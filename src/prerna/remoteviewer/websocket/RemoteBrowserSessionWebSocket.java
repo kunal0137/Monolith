@@ -46,6 +46,7 @@ import jakarta.websocket.Session;
 import jakarta.websocket.server.PathParam;
 import jakarta.websocket.server.ServerEndpoint;
 import prerna.auth.User;
+import prerna.remoteviewer.model.RemoteBrowserControlOwner;
 import prerna.remoteviewer.model.RemoteBrowserInputEvent;
 import prerna.remoteviewer.security.RemoteBrowserInputEventValidator;
 import prerna.remoteviewer.service.RemoteBrowserRecordingService;
@@ -105,16 +106,24 @@ public class RemoteBrowserSessionWebSocket {
 		// Bind the RemoteBrowserFrameSender and flag the viewer as connected. The
 		// session's event loop (started by RemoteBrowserSessionManager at creation
 		// time) is already running and reads these two volatile fields each tick - it
-		// will begin streaming frames as soon as they are set.
+		// will begin streaming frames as soon as they are set. Synchronize on
+		// wsSession because control-state / agent-step updates can arrive from
+		// reactor threads concurrently with BrowserLoop frame streaming.
 		session.setRemoteBrowserFrameSender(json -> {
-			try {
-				wsSession.getBasicRemote().sendText(json);
-			} catch (IOException e) {
-				classLogger.debug("WS send failed: {}", e.getMessage());
+			synchronized (wsSession) {
+				if (!wsSession.isOpen()) {
+					return;
+				}
+				try {
+					wsSession.getBasicRemote().sendText(json);
+				} catch (IOException | IllegalStateException e) {
+					classLogger.debug("WS send failed: {}", e.getMessage());
+				}
 			}
 		});
 		session.setWsConnected(true);
 		RemoteBrowserSessionManager.getInstance().sendTabState(session);
+		RemoteBrowserSessionManager.getInstance().sendControlState(session);
 
 		classLogger.info("WebSocket opened for browser session {} by user {}", sessionId,
 				user.getPrimaryLoginToken().getId());
@@ -150,6 +159,31 @@ public class RemoteBrowserSessionWebSocket {
 		if ("close-session".equals(event.getType())) {
 			RemoteBrowserSessionManager.getInstance().finishSession(sessionId);
 			return;
+		}
+		if ("takeover".equals(event.getType())) {
+			session.requestHumanTakeover("User took over browser control");
+			RemoteBrowserSessionManager.getInstance().sendControlState(session);
+			return;
+		}
+		if ("handback".equals(event.getType())) {
+			session.handbackToAgent();
+			RemoteBrowserSessionManager.getInstance().sendControlState(session);
+			return;
+		}
+
+		// While the agent owns control, ignore casual mouse hover events so
+		// hovering the sidebar doesn't interrupt automation, but let any deliberate
+		// click/key/navigation immediately trigger human takeover.
+		if (session.getControlOwner() == RemoteBrowserControlOwner.AGENT) {
+			String type = event.getType();
+			if ("mouse-move".equals(type)) {
+				return;
+			}
+			if ("mouse-click".equals(type) || "mouse-down".equals(type) || "key".equals(type)
+					|| "type-text".equals(type) || "navigate".equals(type)) {
+				session.requestHumanTakeover("User interacted with browser");
+				RemoteBrowserSessionManager.getInstance().sendControlState(session);
+			}
 		}
 
 		// All other events: enqueue for the Playwright thread

@@ -58,6 +58,7 @@ import prerna.remoteviewer.model.RemoteBrowserRecordedStep;
 import prerna.remoteviewer.model.RemoteBrowserSessionCreateRequest;
 import prerna.remoteviewer.model.RemoteBrowserSessionCreateResponse;
 import prerna.remoteviewer.security.RemoteBrowserUrlSafetyValidator;
+import prerna.remoteviewer.service.RemoteBrowserFastSnapshot;
 import prerna.remoteviewer.service.RemoteBrowserSession;
 import prerna.remoteviewer.service.RemoteBrowserSessionManager;
 import prerna.semoss.web.services.local.ResourceUtility;
@@ -143,6 +144,151 @@ public class RemoteBrowserSessionController {
 				session.getViewportWidth(), session.getViewportHeight(), safeUrl(session));
 
 		classLogger.info("Browser session {} created for user {}", session.getSessionId(), userId);
+		return Response.ok(GSON.toJson(resp)).build();
+	}
+
+	/**
+	 * Returns the user's currently active remote browser session (if any) without
+	 * closing or disrupting an attached WebSocket viewer or running agent.
+	 *
+	 * <p>
+	 * GET /api/browser-sessions/active
+	 */
+	@GET
+	@Path("/active")
+	@Produces(MediaType.APPLICATION_JSON)
+	public Response getActiveSession(@Context HttpServletRequest request) {
+		User user;
+		try {
+			user = ResourceUtility.getUser(request);
+		} catch (IllegalAccessException e) {
+			return buildError(Response.Status.UNAUTHORIZED, "User session is invalid");
+		}
+
+		Optional<RemoteBrowserSession> opt = RemoteBrowserSessionManager.getInstance().getActiveUserSession(user);
+		if (opt.isEmpty()) {
+			return Response.ok(GSON.toJson(Map.of("active", false))).build();
+		}
+
+		RemoteBrowserSession session = opt.get();
+		Map<String, Object> resp = new java.util.LinkedHashMap<>();
+		resp.put("active", true);
+		resp.put("sessionId", session.getSessionId());
+		resp.put("webSocketUrl", "/browserSocket/" + session.getSessionId());
+		resp.put("viewportWidth", session.getViewportWidth());
+		resp.put("viewportHeight", session.getViewportHeight());
+		resp.put("currentUrl", safeUrl(session));
+		resp.put("controlState", session.getControlStateMap());
+		return Response.ok(GSON.toJson(resp)).build();
+	}
+
+	/**
+	 * Hands live input control of an active browser session to the human operator,
+	 * pausing any running autonomous agent safely between steps.
+	 *
+	 * <p>
+	 * POST /api/browser-sessions/{sessionId}/takeover
+	 */
+	@POST
+	@Path("/{sessionId}/takeover")
+	@Consumes(MediaType.APPLICATION_JSON)
+	@Produces(MediaType.APPLICATION_JSON)
+	public Response takeoverSession(@Context HttpServletRequest request, @PathParam("sessionId") String sessionId,
+			String body) {
+		User user;
+		try {
+			user = ResourceUtility.getUser(request);
+		} catch (IllegalAccessException e) {
+			return buildError(Response.Status.UNAUTHORIZED, "User session is invalid");
+		}
+
+		Optional<RemoteBrowserSession> opt = RemoteBrowserSessionManager.getInstance().getSession(sessionId);
+		if (opt.isEmpty()) {
+			return buildError(Response.Status.NOT_FOUND, "Session not found");
+		}
+		RemoteBrowserSession session = opt.get();
+		if (!session.isOwnedBy(user)) {
+			return buildError(Response.Status.FORBIDDEN, "Access denied");
+		}
+
+		String reason = "Human took over browser control";
+		if (body != null && !body.isBlank()) {
+			try {
+				ControlTransitionRequest req = GSON.fromJson(body, ControlTransitionRequest.class);
+				if (req != null && req.reason != null && !req.reason.isBlank()) {
+					reason = req.reason.trim();
+				}
+			} catch (Exception ignored) {
+			}
+		}
+
+		session.requestHumanTakeover(reason);
+		RemoteBrowserSessionManager.getInstance().sendControlState(session);
+		Map<String, Object> resp = new java.util.LinkedHashMap<>();
+		resp.put("status", "human_in_control");
+		resp.put("controlState", session.getControlStateMap());
+		return Response.ok(GSON.toJson(resp)).build();
+	}
+
+	/**
+	 * Releases human control back to Playground/agent without closing the browser
+	 * session or clearing cookies/tabs, returning a fresh compact page snapshot.
+	 *
+	 * <p>
+	 * POST /api/browser-sessions/{sessionId}/handback
+	 */
+	@POST
+	@Path("/{sessionId}/handback")
+	@Consumes(MediaType.APPLICATION_JSON)
+	@Produces(MediaType.APPLICATION_JSON)
+	public Response handbackSession(@Context HttpServletRequest request, @PathParam("sessionId") String sessionId,
+			String body) {
+		User user;
+		try {
+			user = ResourceUtility.getUser(request);
+		} catch (IllegalAccessException e) {
+			return buildError(Response.Status.UNAUTHORIZED, "User session is invalid");
+		}
+
+		Optional<RemoteBrowserSession> opt = RemoteBrowserSessionManager.getInstance().getSession(sessionId);
+		if (opt.isEmpty()) {
+			return buildError(Response.Status.NOT_FOUND, "Session not found");
+		}
+		RemoteBrowserSession session = opt.get();
+		if (!session.isOwnedBy(user)) {
+			return buildError(Response.Status.FORBIDDEN, "Access denied");
+		}
+
+		String note = "";
+		if (body != null && !body.isBlank()) {
+			try {
+				ControlTransitionRequest req = GSON.fromJson(body, ControlTransitionRequest.class);
+				if (req != null && req.note != null && !req.note.isBlank()) {
+					note = req.note.trim();
+				}
+			} catch (Exception ignored) {
+			}
+		}
+
+		session.handbackToAgent();
+		RemoteBrowserSessionManager.getInstance().sendControlState(session);
+
+		Map<String, Object> compactSnapshot = null;
+		try {
+			compactSnapshot = RemoteBrowserFastSnapshot.formatCompactSnapshot(RemoteBrowserFastSnapshot.observe(session));
+		} catch (Exception e) {
+			classLogger.debug("Handback snapshot failed for session {}: {}", sessionId, e.getMessage());
+		}
+
+		Map<String, Object> resp = new java.util.LinkedHashMap<>();
+		resp.put("status", "handed_back");
+		resp.put("sessionId", sessionId);
+		resp.put("currentUrl", safeUrl(session));
+		resp.put("userNote", note);
+		resp.put("controlState", session.getControlStateMap());
+		if (compactSnapshot != null) {
+			resp.put("snapshot", compactSnapshot);
+		}
 		return Response.ok(GSON.toJson(resp)).build();
 	}
 
@@ -364,5 +510,10 @@ public class RemoteBrowserSessionController {
 		private String title;
 		private String description;
 		private String intent;
+	}
+
+	private static class ControlTransitionRequest {
+		private String reason;
+		private String note;
 	}
 }
